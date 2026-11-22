@@ -23,6 +23,13 @@
   header p { margin: 4px 0 0; font-size: 11px; letter-spacing: .32em; text-transform: uppercase; color: #d99a7e; }
   main { max-width: 640px; margin: 0 auto; padding: 16px; }
   .photo { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 8px; box-shadow: 0 8px 28px rgba(0,0,0,.12); }
+  .photo { position: relative; touch-action: pan-y; }
+  .nav { position: absolute; top: 50%; transform: translateY(-50%); width: 46px; height: 46px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+    background: rgba(31,23,20,.55); color: #fff; text-decoration: none; -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); -webkit-tap-highlight-color: transparent; }
+  .nav:active { background: rgba(31,23,20,.8); }
+  .nav.prev { left: 16px; } .nav.next { right: 16px; }
+  .nav svg { width: 26px; height: 26px; }
+  .count { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); background: rgba(31,23,20,.55); color: #fff; font-size: 12px; padding: 3px 10px; border-radius: 99px; pointer-events: none; }
   .photo img { width: 100%; display: block; border-radius: 8px; min-height: 200px; background: #00000010; }
   .wait { text-align: center; padding: 60px 16px; color: var(--mut); }
   .spinner { width: 34px; height: 34px; border: 3px solid var(--line); border-top-color: var(--rose); border-radius: 50%; margin: 0 auto 14px; animation: spin 1s linear infinite; }
@@ -81,7 +88,9 @@ const ICON = {
   sms: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
   mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M22 6l-10 7L2 6"/></svg>',
   photos: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>',
-  fb: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 8V6.5c0-.7.5-1 1-1h2V2h-3c-3 0-4 2-4 4.3V8H7v3.5h3V22h4V11.5h3l.5-3.5H14z"/></svg>'
+  fb: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 8V6.5c0-.7.5-1 1-1h2V2h-3c-3 0-4 2-4 4.3V8H7v3.5h3V22h4V11.5h3l.5-3.5H14z"/></svg>',
+  left: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+  right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>'
 };
 
 let eventTitle = '';                       // filled in from Cloudinary (the booth uploads the card title with each photo)
@@ -102,7 +111,13 @@ const possessive = t => {
 };
 const decodeTitle = r => { let t = r && r.context && r.context.custom && r.context.custom.title; try { t = t ? decodeURIComponent(t) : ''; } catch {} return possessive((t || '').trim()); };
 // Every photo of an event (newest first) + its title. Needs Cloudinary "Resource list" enabled.
-async function eventList(e) {
+// Cached per event so flipping through photos with the arrows doesn't refetch the list each time.
+const lists = {};
+function eventList(e, fresh) {
+  if (fresh || !lists[e]) lists[e] = fetchEventList(e).catch(err => { delete lists[e]; throw err; });
+  return lists[e];
+}
+async function fetchEventList(e) {
   const r = await fetch(`https://res.cloudinary.com/${encodeURIComponent(C.cloudName)}/image/list/${e}.json?t=${Date.now()}`);
   if (!r.ok) throw new Error(r.status);
   const list = (await r.json()).resources.sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -136,6 +151,18 @@ function cta() {
 }
 
 // ---------- single photo ----------
+let photoToken = 0;
+// Arrow/swipe navigation swaps the photo in place. replaceState keeps the address shareable,
+// and the Back button still returns to the event gallery instead of stepping through every photo.
+function showPhoto(p) {
+  history.replaceState(null, '', `?p=${encodeURIComponent(p).replace('%2F', '/')}`);
+  photoPage(p);
+}
+document.addEventListener('keydown', ev => {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || !/^Arrow(Left|Right)$/.test(ev.key)) return;
+  const el = $(ev.key === 'ArrowLeft' ? '#prev' : '#next');
+  if (el && !el.hidden) el.click();
+});
 function photoPage(p) {
   if (!/^[a-z0-9-]+\/[a-z0-9]+$/.test(p)) return notFound();
   const id = `${C.cloudFolder}/${p}`;
@@ -156,7 +183,10 @@ function photoPage(p) {
   $('#app').innerHTML = `
     <a class="btn event" id="allBtn" href="?e=${esc(event)}">${ICON.photos} See all photos from this event</a>
     <div class="photo"><div class="wait" id="wait"><div class="spinner"></div>Your photo is on its way…<br><small>This usually takes a few seconds.</small></div>
-      <img id="img" alt="Your photo booth picture" hidden></div>
+      <img id="img" alt="Your photo booth picture" hidden>
+      <a class="nav prev" id="prev" href="#" aria-label="Previous photo" hidden>${ICON.left}</a>
+      <a class="nav next" id="next" href="#" aria-label="Next photo" hidden>${ICON.right}</a>
+      <span class="count" id="count" hidden></span></div>
     <div class="actions">
       <button class="btn primary" id="share">${ICON.share} Share to Instagram, Facebook…</button>
       <a class="btn" id="save" href="${esc(dlUrl)}">${ICON.save} Save photo</a>
@@ -170,17 +200,46 @@ function photoPage(p) {
     ${cta()}
     <a class="more" href="?e=${esc(event)}">See all photos from this event →</a>`;
 
-  eventList(event).then(({ title }) => {
-    if (!title) return;
-    eventTitle = title;
-    $('#allBtn').innerHTML = `${ICON.photos} See all photos from ${esc(title)}`;
-    $('#capText').textContent = caption();
-    $('#fbBtn').href = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(pageUrl)}&quote=${encodeURIComponent(caption())}`;
-  }).catch(() => {});
+  const token = ++photoToken; // ignore late results once the guest has moved to another photo
+  const withList = ({ list, title }, retried) => {
+    if (token !== photoToken) return;
+    if (title) {
+      eventTitle = title;
+      $('#allBtn').innerHTML = `${ICON.photos} See all photos from ${esc(title)}`;
+      $('#capText').textContent = caption();
+      $('#fbBtn').href = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(pageUrl)}&quote=${encodeURIComponent(caption())}`;
+    }
+    // Prev/next arrows, in the same order as the event gallery (newest first).
+    const i = list.findIndex(x => x.public_id === id);
+    if (i < 0) { // a just-taken photo may not be in the list yet
+      if (!retried) setTimeout(() => eventList(event, true).then(r => withList(r, true)).catch(() => {}), 5000);
+      return;
+    }
+    const setNav = (el, x) => {
+      if (!x) return;
+      const np = x.public_id.slice(C.cloudFolder.length + 1);
+      el.href = `?p=${esc(np)}`; el.hidden = false;
+      el.onclick = ev => { ev.preventDefault(); showPhoto(np); };
+      new Image().src = `${base}/c_limit,w_1200,h_1200,f_auto,q_auto/${x.public_id}.jpg?v=0`; // preload so the switch is instant
+    };
+    setNav($('#prev'), list[i - 1]);
+    setNav($('#next'), list[i + 1]);
+    if (list.length > 1) { $('#count').textContent = `${i + 1} of ${list.length}`; $('#count').hidden = false; }
+  };
+  eventList(event).then(r => withList(r)).catch(() => {});
+
+  // Swipe left/right on the photo to flip through the event.
+  let sx = 0, sy = 0;
+  const box = $('.photo');
+  box.addEventListener('touchstart', ev => { sx = ev.touches[0].clientX; sy = ev.touches[0].clientY; }, { passive: true });
+  box.addEventListener('touchend', ev => {
+    const dx = ev.changedTouches[0].clientX - sx, dy = ev.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) { const el = $(dx > 0 ? '#prev' : '#next'); if (!el.hidden) el.click(); }
+  });
 
   let blob = null, tries = 0;
   const img = $('#img');
-  const load = () => { img.src = `${viewUrl}?v=${tries}`; };
+  const load = () => { if (img.isConnected) img.src = `${viewUrl}?v=${tries}`; };
   img.onload = async () => {
     $('#wait').hidden = true; img.hidden = false;
     // JPEG (not WebP) for sharing: Instagram/Facebook accept it everywhere.
