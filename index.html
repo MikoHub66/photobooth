@@ -109,6 +109,14 @@ const possessive = t => {
   if (!/\s(?:and|&)\s/i.test(m[1]) && /^(Party|Celebration|Shower|Reception|Anniversary)\b/i.test(m[2])) return t; // "Company Party" stays
   return `${m[1]}'s ${m[2]}`;
 };
+// Photos uploaded by hand in Cloudinary have a public ID of just "abc1234" (no folder in it);
+// photos from the booth app have "folder/event/abc1234". Both become "event/abc1234" here.
+const byHand = x => !x.public_id.startsWith(C.cloudFolder + '/');
+const photoPath = (x, event) => byHand(x)
+  ? `${event || (x.asset_folder || '').split('/')[1] || ''}/${x.public_id.split('/').pop()}`
+  : x.public_id.slice(C.cloudFolder.length + 1);
+// Hand-uploaded photos carry no title, so make one from the event id: "261231-khalid-party" -> "Khalid Party".
+const titleFromSlug = slug => slug.replace(/^\d{6}-/, '').split('-').map(w => /^(and|of|the)$/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
 const decodeTitle = r => { let t = r && r.context && r.context.custom && r.context.custom.title; try { t = t ? decodeURIComponent(t) : ''; } catch {} return possessive((t || '').trim()); };
 // Every photo of an event (newest first) + its title. Needs Cloudinary "Resource list" enabled.
 // Cached per event so flipping through photos with the arrows doesn't refetch the list each time.
@@ -121,7 +129,7 @@ async function fetchEventList(e) {
   const r = await fetch(`https://res.cloudinary.com/${encodeURIComponent(C.cloudName)}/image/list/${e}.json?t=${Date.now()}`);
   if (!r.ok) throw new Error(r.status);
   const list = (await r.json()).resources.sort((a, b) => b.created_at.localeCompare(a.created_at));
-  return { list, title: (list.map(decodeTitle).find(Boolean)) || '' };
+  return { list, title: list.map(decodeTitle).find(Boolean) || (list.some(byHand) ? possessive(titleFromSlug(e)) : '') };
 }
 // "Send me the link": opens the phone's own Messages / email app with the link filled in (no sign-up, nothing stored).
 function sendBox(url, what) {
@@ -164,10 +172,15 @@ document.addEventListener('keydown', ev => {
   if (el && !el.hidden) el.click();
 });
 function photoPage(p) {
-  if (!/^[a-z0-9-]+\/[a-z0-9]+$/.test(p)) return notFound();
-  const id = `${C.cloudFolder}/${p}`;
-  const url = `${base}/${id}.jpg`;                               // stored phone-size JPEG: used for share + save
-  const viewUrl = `${base}/c_limit,w_1200,h_1200,f_auto,q_auto/${id}.jpg`; // compressed WebP/AVIF for viewing
+  if (!/^[a-z0-9-]+\/\w[\w-]*$/.test(p)) return notFound();
+  let id = `${C.cloudFolder}/${p}`, url, viewUrl, dlUrl;
+  const setId = newId => {
+    id = newId;
+    url = `${base}/${id}.jpg`;                               // stored phone-size JPEG: used for share + save
+    viewUrl = `${base}/c_limit,w_1200,h_1200,f_auto,q_auto/${id}.jpg`; // compressed WebP/AVIF for viewing
+    dlUrl = `${base}/fl_attachment:rustyrose-photobooth-${p.split('/')[1]}/${id}.jpg`;
+  };
+  setId(id);
   // Event ids start with YYMMDD; photos are removed from the cloud after C.keepDays.
   const m = p.match(/^(\d\d)(\d\d)(\d\d)-/);
   if (m && C.keepDays) {
@@ -177,7 +190,6 @@ function photoPage(p) {
       return;
     }
   }
-  const dlUrl = `${base}/fl_attachment:rustyrose-photobooth-${p.split('/')[1]}/${id}.jpg`;
   const event = p.split('/')[0];
   const pageUrl = location.href;
   $('#app').innerHTML = `
@@ -210,14 +222,19 @@ function photoPage(p) {
       $('#fbBtn').href = `https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(pageUrl)}&quote=${encodeURIComponent(caption())}`;
     }
     // Prev/next arrows, in the same order as the event gallery (newest first).
-    const i = list.findIndex(x => x.public_id === id);
+    const i = list.findIndex(x => photoPath(x, event) === p);
     if (i < 0) { // a just-taken photo may not be in the list yet
       if (!retried) setTimeout(() => eventList(event, true).then(r => withList(r, true)).catch(() => {}), 5000);
       return;
     }
+    if (list[i].public_id !== id) { // uploaded by hand: switch to its real address
+      setId(list[i].public_id);
+      $('#save').href = dlUrl;
+      tries = 0; load();
+    }
     const setNav = (el, x) => {
       if (!x) return;
-      const np = x.public_id.slice(C.cloudFolder.length + 1);
+      const np = photoPath(x, event);
       el.href = `?p=${esc(np)}`; el.hidden = false;
       el.onclick = ev => { ev.preventDefault(); showPhoto(np); };
       new Image().src = `${base}/c_limit,w_1200,h_1200,f_auto,q_auto/${x.public_id}.jpg?v=0`; // preload so the switch is instant
@@ -273,7 +290,7 @@ async function galleryPage(e) {
   try {
     const { list, title } = await eventList(e);
     const items = list.map(x => {
-      const p = x.public_id.slice(C.cloudFolder.length + 1);
+      const p = photoPath(x, e);
       return `<a href="?p=${esc(p)}"><img loading="lazy" alt="" src="${base}/c_fill,w_360,h_360,q_auto,f_auto/${esc(x.public_id)}.jpg"></a>`;
     }).join('');
     $('#app').innerHTML = `<h2 class="title">${esc(title || 'Event photos')} <small style="color:var(--mut);font-size:14px">(${list.length})</small></h2>
@@ -328,10 +345,10 @@ async function homePage() {
     if (r.ok) {
       const cutoff = Date.now() - (C.homeDays || 2) * 86400000, by = new Map();
       for (const x of (await r.json()).resources) {
-        const slug = x.public_id.split('/')[1];
+        const slug = photoPath(x).split('/')[0];
         if (!slug || !/^[a-z0-9-]+$/.test(slug) || Date.parse(x.created_at) < cutoff) continue;
         const ev = by.get(slug) || { slug, n: 0, last: '', title: '' };
-        ev.n++; if (x.created_at > ev.last) ev.last = x.created_at; ev.title ||= decodeTitle(x);
+        ev.n++; if (x.created_at > ev.last) ev.last = x.created_at; ev.title ||= decodeTitle(x) || (byHand(x) ? possessive(titleFromSlug(slug)) : '');
         by.set(slug, ev);
       }
       events = [...by.values()].filter(ev => ev.title).sort((a, b) => b.last.localeCompare(a.last));
